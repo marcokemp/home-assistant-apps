@@ -4,6 +4,12 @@
 
 **Current version: 0.2.0.** The broker uses your existing ESPHome Device Builder for builds and OTA. A small Home Assistant integration lets the designated non-admin Codex user reach the broker through the existing Home Assistant HTTPS connection. [Architecture and API review](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
+## Project status
+
+**Development paused on 9 December 2026.** The next trial will use a dedicated Home Assistant admin account for Codex. Broker installation and live verification are deferred.
+
+Restart from [v0.2.0](https://github.com/marcokemp/home-assistant-apps/tree/v0.2.0) if independent owner approval for restarts, firmware uploads, and restores becomes a requirement for standing access. The release passed its offline tests and build checks. The first live checks are to confirm private HTTPS access, the public Cloudflare path block, and the approval boundary before requesting any maintenance operation. See the [architecture review](ARCHITECTURE.md) and the installation and lab checks below.
+
 ## Install once
 
 Install using a trusted administrator session. Start on a lab Home Assistant OS system if available. Leave the existing Device Builder app, automatic startup, watchdog, and network settings as they are.
