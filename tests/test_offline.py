@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -24,15 +23,13 @@ def module(name, file):
 
 
 broker = module("maintenance_broker", "broker/app.py")
-worker = module("esp_worker", "worker/app.py")
 REV = "a" * 40
 PROJECT = "bench.yaml"
 DEVICE = str(__import__("ipaddress").IPv4Address(167772202))
 
 
 def options(**changes):
-    return {"machine_token": "m" * 40, "operator_code": "o" * 40, "worker_token": "w" * 40,
-            "worker_host": "local-ha-maintenance-worker", "app_logs": [],
+    return {"bridge_token": "m" * 40, "operator_code": "o" * 40, "app_logs": [],
             "reload_domains": ["automation", "script"], "projects": [{"file": PROJECT, "address": DEVICE}],
             **changes}
 
@@ -136,17 +133,17 @@ class BrokerTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*self.broker.tasks)
         self.assertEqual(self.broker.upstream.await_args.args[:2], ("POST", "/backups/backup1/restore/full"))
 
-    async def test_unknown_ota_digest_cannot_queue(self):
-        self.broker.upstream.return_value = {"artifacts": []}
-        await self.post("ota", {"project": PROJECT, "revision": REV, "artifact": "a" * 64}, 404)
+    async def test_ota_without_broker_build_cannot_queue(self):
+        await self.post("ota", {"project": PROJECT, "revision": REV, "build": "unknown"}, 409)
         self.assertEqual(self.broker.approvals, {})
+        self.broker.upstream.assert_not_awaited()
 
     async def test_device_builder_mcp_wire_only_sends_fixed_read_operations(self):
         requests = []
         app = broker.web.Application()
 
         async def handler(request):
-            self.assertEqual(request.headers["Authorization"], "Bearer synthetic-session")
+            self.assertNotIn("Authorization", request.headers)
             message = await request.json()
             requests.append(message)
             args = message["params"]["arguments"]
@@ -158,9 +155,7 @@ class BrokerTest(unittest.IsolatedAsyncioTestCase):
 
         app.router.add_post("/api/mcp", handler)
         async with TestServer(app) as upstream:
-            self.broker.device_builder = upstream.make_url("/").host
-            self.broker.device_builder_port = upstream.make_url("/").port
-            self.broker.device_builder_token = "synthetic-session"
+            self.broker.builder_port = AsyncMock(return_value=upstream.make_url("/").port)
             self.assertEqual((await self.broker.devices())["devices"], [
                 {"configuration": PROJECT, "name": "benchtop"}
             ])
@@ -179,17 +174,106 @@ class BrokerTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(broker.Denied, "builder_job_not_allowlisted"):
             await self.broker.builder_job("other")
 
-    async def test_approval_rejects_changed_esp_transport_inputs(self):
-        artifact = "c" * 64
-        self.broker.upstream.return_value = {"artifacts": [
-            {"project": PROJECT, "revision": REV, "artifact": artifact, "address": DEVICE}
-        ]}
-        self.broker.snapshot = AsyncMock(side_effect=[{PROJECT: "original"}, {PROJECT: "changed"}])
-        result = await self.post("ota", {"project": PROJECT, "revision": REV, "artifact": artifact})
+    def record_build(self):
+        context = (REV, "snapshot", DEVICE)
+        self.broker.receipts[PROJECT] = {"revision": REV, "job": "compile1",
+                                         "context": context, "artifact": "c" * 64}
+        self.broker.check_esp_context = AsyncMock(return_value=context)
+        self.broker.builder_port = AsyncMock(return_value=6612)
+        self.broker.builder_idle = AsyncMock()
+        self.broker.builder_ws = AsyncMock(return_value={"job_id": "upload1"})
+        self.broker.poll_builder = AsyncMock(return_value={"success": True})
+        self.broker.firmware = AsyncMock(return_value="c" * 64)
+
+    async def test_approval_rejects_revision_or_transport_change(self):
+        self.record_build()
+        result = await self.post("ota", {"project": PROJECT, "revision": REV, "build": "compile1"})
+        self.broker.check_esp_context.side_effect = broker.Denied(409, "esp_inputs_changed")
         self.assertEqual((await self.approve(result["approval_id"])).status, 200)
         await asyncio.gather(*self.broker.tasks)
-        self.broker.upstream.assert_awaited_once_with("GET", "/artifacts", worker=True)
-        self.assertEqual(list(self.broker.jobs.values())[-1]["error"], "ota_inputs_changed")
+        self.broker.builder_ws.assert_not_awaited()
+        self.assertEqual(list(self.broker.jobs.values())[-1]["error"], "esp_inputs_changed")
+
+    async def test_approved_ota_uses_upload_only_to_configured_address(self):
+        self.record_build()
+        result = await self.post("ota", {"project": PROJECT, "revision": REV, "build": "compile1"})
+        self.broker.builder_ws.assert_not_awaited()
+        self.assertEqual((await self.approve(result["approval_id"])).status, 200)
+        await asyncio.gather(*self.broker.tasks)
+        self.broker.builder_ws.assert_awaited_once_with(6612, "firmware/upload",
+                                                     {"configuration": PROJECT, "port": DEVICE})
+
+    async def test_approved_ota_rejects_changed_advisory_artifact(self):
+        self.record_build()
+        result = await self.post("ota", {"project": PROJECT, "revision": REV, "build": "compile1"})
+        self.broker.firmware.return_value = "b" * 64
+        self.assertEqual((await self.approve(result["approval_id"])).status, 200)
+        await asyncio.gather(*self.broker.tasks)
+        self.broker.builder_ws.assert_not_awaited()
+        self.assertEqual(list(self.broker.jobs.values())[-1]["error"], "artifact_changed")
+
+    async def test_no_deferred_projects_or_replaced_compile(self):
+        self.record_build()
+        self.broker.builder_idle = broker.Broker.builder_idle.__get__(self.broker)
+        self.broker.builder_ws.return_value = [{"status": "queued", "job_type": "install"}]
+        with self.assertRaisesRegex(broker.Denied, "builder_project_busy_or_deferred"):
+            await self.broker.builder_idle(6612, PROJECT, "compile1")
+        self.broker.builder_ws.return_value = [
+            {"status": "completed", "job_type": "compile", "job_id": "compile2", "created_at": "2026-02-02"},
+            {"status": "completed", "job_type": "install", "job_id": "install1", "created_at": "2026-01-01"},
+        ]
+        with self.assertRaisesRegex(broker.Denied, "builder_compile_changed"):
+            await self.broker.builder_idle(6612, PROJECT, "compile1")
+
+    async def test_compile_uses_device_builder_validation_and_poll_without_upload(self):
+        requests = []
+        server = broker.web.Application()
+
+        async def mcp(request):
+            message = await request.json()
+            name = message["params"]["name"]
+            requests.append(name)
+            values = {
+                "validate_config": {"success": True, "output": ["secret should not be exposed"]},
+                "compile": {"job_id": "compile1", "status": "queued"},
+                "get_job": {"configuration": PROJECT, "status": "completed", "output": ["success"]},
+            }
+            return broker.web.json_response({"jsonrpc": "2.0", "id": 1, "result": {
+                "content": [{"type": "text", "text": json.dumps(values[name])}], "isError": False,
+            }})
+
+        async def ws(request):
+            socket = broker.web.WebSocketResponse()
+            await socket.prepare(request)
+            await socket.send_json({"ha_addon": True, "requires_auth": False})
+            message = await socket.receive_json()
+            requests.append(message["command"])
+            await socket.send_json({"message_id": message["message_id"], "result": []})
+            return socket
+
+        server.router.add_post("/api/mcp", mcp)
+        server.router.add_get("/ws", ws)
+        self.broker.snapshot = AsyncMock(return_value={PROJECT: "fixture"})
+        async with TestServer(server) as upstream:
+            self.broker.builder_port = AsyncMock(return_value=upstream.port)
+            result = await self.post("esp-compile", {"project": PROJECT, "revision": REV})
+            await asyncio.gather(*self.broker.tasks)
+        receipt = self.broker.jobs[result["job_id"]]["result"]
+        self.assertEqual(receipt["builder_job"], "compile1")
+        self.assertEqual(receipt["revision"], REV)
+        self.assertIsNone(receipt["artifact"])
+        self.assertEqual(requests, ["firmware/get_jobs", "firmware/get_binaries", "validate_config",
+                                    "compile", "get_job", "firmware/get_binaries"])
+
+    async def test_builder_port_discovery_requires_started_official_app(self):
+        self.broker.device_builder_slug = "fixture_esphome"
+        self.broker.upstream.return_value = {"host_network": True, "ingress": True,
+                                              "state": "started", "ingress_port": 6000}
+        self.assertEqual(await self.broker.builder_port(), 6000)
+        self.broker.upstream.assert_awaited_once_with("GET", "/addons/fixture_esphome/info")
+        self.broker.upstream.return_value["host_network"] = False
+        with self.assertRaisesRegex(broker.Denied, "builder_ingress_unavailable"):
+            await self.broker.builder_port()
 
     async def test_log_values_redacted(self):
         value = "Authorization: Bearer fixture-supervisor-token\nkey=abc123\nkeep"
@@ -223,57 +307,6 @@ class GitSnapshotTest(unittest.IsolatedAsyncioTestCase):
             (root / "esphome" / PROJECT).write_text("esphome:\n  name: modified\n")
             with self.assertRaisesRegex(broker.Denied, "source_does_not_match_revision"):
                 await app.snapshot(PROJECT, rev)
-
-
-class WorkerTest(unittest.IsolatedAsyncioTestCase):
-    async def test_worker_auth_before_operation(self):
-        with tempfile.TemporaryDirectory() as path:
-            app = worker.Worker("w" * 40, Path(path))
-            app.operation = AsyncMock()
-            async with TestClient(TestServer(worker.app(app))) as client:
-                self.assertEqual((await client.post("/ota", json={})).status, 401)
-                self.assertEqual((await client.post("/shell", json={}, headers={"Authorization": "Bearer " + app.token})).status, 404)
-            app.operation.assert_not_awaited()
-
-    async def test_retained_image_rechecked_before_ota(self):
-        with tempfile.TemporaryDirectory() as path:
-            root = Path(path)
-            app = worker.Worker("w" * 40, root / "store")
-            (root / "build").mkdir()
-            payload = b"synthetic firmware"
-            (root / "build" / "firmware.ota.bin").write_bytes(payload)
-            body = {"project": PROJECT, "revision": REV, "address": DEVICE,
-                    "files": {PROJECT: "esphome:\n  name: bench\nesp8266:\n  board: d1_mini\n"}}
-            artifact = app.retain(root, body)["artifact"]
-            self.assertEqual(artifact, hashlib.sha256(payload).hexdigest())
-            app.command = AsyncMock(return_value={"success": True})
-            await app.operation("ota", {**body, "artifact": artifact})
-            arguments = app.command.await_args.args[0]
-            self.assertIn("--file", arguments)
-            self.assertEqual(arguments[-4:], ["--device", DEVICE, "--ota-platform", "esphome"])
-            [binary] = app.storage.glob("*.bin")
-            binary.write_bytes(b"changed")
-            with self.assertRaisesRegex(worker.WorkerError, "artifact_mismatch"):
-                await app.operation("ota", {**body, "artifact": artifact})
-            self.assertEqual(app.command.await_count, 1)
-
-    async def test_worker_rejects_untrusted_build_inputs(self):
-        for text in ("external_components: []", "packages: {remote: github://example/a}", "a: !include /etc/passwd",
-                     "esphome: {platformio_options: {extra_scripts: script.py}}", "a: !include ../secrets.yaml",
-                     "esphome: {includes: ['/etc/passwd']}"):
-            with self.subTest(text=text):
-                with self.assertRaises(worker.WorkerError):
-                    worker.yaml_sources({PROJECT: text}, PROJECT)
-        worker.yaml_sources({PROJECT: "packages:\n  sample: !include packages/sample.yaml",
-                             "packages/sample.yaml": "sensor: []"}, PROJECT)
-
-    async def test_production_yaml_is_never_returned(self):
-        with tempfile.TemporaryDirectory() as path:
-            app = worker.Worker("w" * 40, Path(path))
-            app.command = AsyncMock(return_value={"success": True, "lines": ["do-not-return"]})
-            result = await app.operation("validate", {"project": PROJECT, "revision": REV,
-                                         "address": DEVICE, "files": {PROJECT: "esphome: {}"}})
-            self.assertEqual(result, {"success": True})
 
 
 if __name__ == "__main__":

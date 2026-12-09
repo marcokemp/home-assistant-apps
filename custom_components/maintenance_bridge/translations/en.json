@@ -1,0 +1,12 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Maintenance Broker Bridge",
+        "data": {"user_id": "Dedicated non-admin user", "token": "Loopback bridge token"}
+      }
+    },
+    "error": {"invalid_user": "Select an active non-admin user.", "invalid_token": "Enter the same random token as the broker."},
+    "abort": {"no_users": "Create a dedicated non-admin Home Assistant user first.", "already_configured": "The bridge is already configured."}
+  }
+}

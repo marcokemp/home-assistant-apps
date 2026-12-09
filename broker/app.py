@@ -1,7 +1,6 @@
 """Private maintenance API and independent, ingress-only owner approval."""
 import asyncio
 from collections import OrderedDict, deque
-from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -13,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import ssl
 import time
 
 from aiohttp import ClientSession, ClientTimeout, web
@@ -27,6 +25,8 @@ RELOADABLE = frozenset({"automation", "script", "scene", "template", "group", "i
                         "input_text", "timer", "person", "zone", "counter"})
 AUTH_LIFETIME = 600
 MAX_PAYLOAD = 3_000_000
+MAX_FIRMWARE = 16_777_216
+BRIDGE_PORT = 8198
 
 
 def fail(status, code):
@@ -94,25 +94,19 @@ class Broker:
         self.options = options
         self.root = root
         self.sup = supervisor_token
-        self.token = options["machine_token"]
+        self.token = options["bridge_token"]
         self.owner = options["operator_code"]
-        self.worker_token = options["worker_token"]
         self.backup_password = options.get("backup_password", "")
-        self.device_builder = options.get("device_builder_host", "")
-        self.device_builder_port = 6052
-        self.device_builder_token = options.get("device_builder_token", "")
-        if self.device_builder and (not match(re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)+"), self.device_builder)
-                                    or not self.device_builder_token):
-            raise ValueError("Device Builder requires an internal app DNS name and a local session token")
+        self.device_builder_slug = options.get("device_builder_slug", "")
+        if self.device_builder_slug and not match(re.compile(r"[a-z0-9]+_(?:esphome|esphome_beta|esphome_dev)"), self.device_builder_slug):
+            raise ValueError("Configure the official Device Builder Supervisor app slug")
         self.auto_reload = options.get("auto_reload_validated", False)
         self.last_sync = None
-        tokens = (self.token, self.owner, self.worker_token)
-        if any(len(token) < 32 or not token.isascii() for token in tokens) or len(set(tokens)) != 3:
-            raise ValueError("Configure three distinct random ASCII credentials of at least 32 characters")
-        host = options["worker_host"]
-        if not match(re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)+"), host):
-            raise ValueError("Invalid worker app DNS name")
-        self.worker = f"http://{host}:8100"
+        tokens = (self.token, self.owner)
+        if any(not match(re.compile(r"[a-zA-Z0-9_-]{32,128}"), token) for token in tokens) or len(set(tokens)) != 2:
+            raise ValueError("Configure two distinct random credentials of at least 32 characters")
+        self.receipts = {}
+        self.artifact_store = Path("/data/firmware")
         self.reloads = frozenset(options["reload_domains"])
         if not self.reloads <= RELOADABLE:
             raise ValueError("Unsupported reload domain")
@@ -142,29 +136,19 @@ class Broker:
         logging.info("maintenance action=%s result=%s request=%s", action, result, request_id)
 
     def redacted(self, text):
-        return redact(text, (self.sup, self.token, self.owner, self.worker_token, self.backup_password,
-                             self.device_builder_token))
+        return redact(text, (self.sup, self.token, self.owner, self.backup_password))
 
-    async def upstream(self, method, path, body=None, *, worker=False, logs=False):
-        token = self.worker_token if worker else self.sup
-        timeout = 960 if worker else 90
-        async with ClientSession(timeout=ClientTimeout(total=timeout), trust_env=False) as session:
-            async with session.request(method, (self.worker if worker else HA) + path, json=body,
-                                       headers={"Authorization": "Bearer " + token}, allow_redirects=False) as response:
+    async def upstream(self, method, path, body=None, *, logs=False):
+        async with ClientSession(timeout=ClientTimeout(total=90), trust_env=False) as session:
+            async with session.request(method, HA + path, json=body,
+                                       headers={"Authorization": "Bearer " + self.sup}, allow_redirects=False) as response:
                 if not 200 <= response.status < 300:
-                    code = f"{'worker' if worker else 'home_assistant'}_http_{response.status}"
-                    if worker:
-                        data = await bounded(response, 4096)
-                        with suppress(ValueError, AttributeError):
-                            message = json.loads(data).get("error")
-                            if match(SLUG, message):
-                                code = "worker_" + message
-                    raise Denied(502, code)
+                    raise Denied(502, f"home_assistant_http_{response.status}")
                 if logs:
                     data = await bounded(response, 65536, tail=True)
                     return self.redacted(data.decode("utf-8", "replace"))
                 data = json.loads(await bounded(response))
-                if not worker and isinstance(data, dict) and "result" in data and "data" in data:
+                if isinstance(data, dict) and "result" in data and "data" in data:
                     require(data["result"] == "ok", 502, "supervisor_operation_failed")
                     return data["data"]
                 return data
@@ -401,33 +385,66 @@ class Broker:
                     applied.append(domain)
                 return {"revision": revision, "reloaded": applied}
             if action == "ota":
-                project, revision, artifact = args
-                current, _ = await self.revision(clean=True)
-                files = await self.snapshot(project, current)
-                after, _ = await self.revision(clean=True)
-                require(current == after and approval.context == (current, self.esp_context(files), self.projects[project]),
-                        409, "ota_inputs_changed")
-                result = await self.upstream("POST", "/ota", {
-                    "project": project, "revision": revision, "artifact": artifact,
-                    "address": self.projects[project], "files": files,
-                }, worker=True)
-                return result
+                project, revision, build, artifact = args
+                receipt = self.receipts.get(project)
+                require(receipt is not None and receipt["job"] == build and receipt["revision"] == revision
+                        and receipt["artifact"] == artifact and receipt["context"] == approval.context,
+                        409, "compile_receipt_changed")
+                await self.check_esp_context(project, revision, approval.context)
+                port = await self.builder_port()
+                await self.builder_idle(port, project, build)
+                if artifact:
+                    require(await self.firmware(port, project) == artifact, 409, "artifact_changed")
+                await self.check_esp_context(project, revision, approval.context)
+                sent = await self.builder_ws(port, "firmware/upload", {
+                    "configuration": project, "port": self.projects[project],
+                })
+                return await self.poll_builder(port, project, sent, "upload", revision)
             raise Denied(400, "unsupported_operation")
 
     @staticmethod
     def backup_result(data):
         return {key: data[key] for key in ("job_id", "slug") if match(SLUG, data.get(key))}
 
-    async def esp(self, action, project):
+    async def check_esp_context(self, project, revision, expected=None):
+        before, _ = await self.revision(clean=True)
+        require(before == revision, 409, "revision_changed")
+        files = await self.snapshot(project, before)
+        after, _ = await self.revision(clean=True)
+        context = (after, self.esp_context(files), self.projects[project])
+        require(before == after and (expected is None or expected == context), 409, "esp_inputs_changed")
+        return context
+
+    async def esp(self, action, project, revision=None):
         require(not self.build.locked() and not self.mutation.locked(), 409, "maintenance_busy")
         async with self.build:
-            before, _ = await self.revision(clean=True)
-            files = await self.snapshot(project, before)
-            after, _ = await self.revision(clean=True)
-            require(before == after, 409, "revision_changed")
-            return await self.upstream("POST", "/" + action, {
-                "project": project, "revision": after, "address": self.projects[project], "files": files,
-            }, worker=True)
+            port = await self.builder_port()
+            if action == "logs":
+                return await self.builder_ws(port, "devices/logs", {
+                    "configuration": project, "port": self.projects[project], "no_states": True,
+                }, sample=True)
+            if revision is None:
+                revision, _ = await self.revision(clean=True)
+            context = await self.check_esp_context(project, revision)
+            if action == "validate":
+                result = await self.builder_mcp(port, "validate_config", {"configuration": project, "tail_lines": 0})
+                await self.check_esp_context(project, revision, context)
+                return {"revision": revision, "success": result.get("success") is True}
+            self.receipts.pop(project, None)
+            await self.builder_idle(port, project)
+            await self.retain_if_available(port, project)
+            validated = await self.builder_mcp(port, "validate_config", {"configuration": project, "tail_lines": 0})
+            require(validated.get("success") is True, 409, "esp_validation_failed")
+            await self.check_esp_context(project, revision, context)
+            started = await self.builder_mcp(port, "compile", {"configuration": project})
+            result = await self.poll_builder(port, project, started, "compile", revision)
+            if result["success"]:
+                await self.check_esp_context(project, revision, context)
+                artifact = await self.retain_if_available(port, project)
+                self.receipts[project] = {"revision": revision, "job": result["builder_job"],
+                                          "context": context, "artifact": artifact}
+                result["artifact"] = artifact or None
+            return result
 
     async def machine(self, request):
         require(authorized(request, self.token), 401, "unauthorized")
@@ -441,23 +458,24 @@ class Broker:
         data = await self.write(action, request)
         return web.json_response(data, status=202 if "job_id" in data or "approval_id" in data else 200)
 
-    async def device_builder_read(self, operation, *, job=None):
-        """Use two fixed upstream MCP tools. Never forward a client tool name."""
-        require(bool(self.device_builder), 409, "device_builder_diagnostics_not_configured")
-        if operation == "inventory":
-            name, arguments = "list_devices", {}
-        elif operation == "job":
-            require(match(SLUG, job), 400, "invalid_builder_job")
-            name, arguments = "get_job", {"job_id": job, "tail_lines": 40}
-        else:
-            raise Denied(404, "unknown_builder_operation")
+    async def builder_port(self):
+        require(bool(self.device_builder_slug), 409, "device_builder_not_configured")
+        info = await self.upstream("GET", f"/addons/{self.device_builder_slug}/info")
+        port = info.get("ingress_port")
+        require(info.get("host_network") is True and info.get("ingress") is True
+                and info.get("state") == "started" and type(port) is int
+                and 1024 <= port <= 65535 and port != BRIDGE_PORT, 502, "builder_ingress_unavailable")
+        return port
+
+    async def builder_mcp(self, port, name, arguments):
+        require(name in {"list_devices", "get_job", "validate_config", "compile"},
+                404, "unknown_builder_operation")
         payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                    "params": {"name": name, "arguments": arguments}}
-        async with ClientSession(timeout=ClientTimeout(total=12), trust_env=False) as client:
-            async with client.post(f"http://{self.device_builder}:{self.device_builder_port}/api/mcp",
-                                   headers={"Authorization": "Bearer " + self.device_builder_token,
-                                            "Accept": "application/json, text/event-stream"},
-                                   json=payload, allow_redirects=False) as response:
+        async with ClientSession(timeout=ClientTimeout(total=100), trust_env=False) as client:
+            async with client.post(f"http://127.0.0.1:{port}/api/mcp", json=payload,
+                                   headers={"Accept": "application/json, text/event-stream"},
+                                   allow_redirects=False) as response:
                 require(response.status == 200, 502, f"device_builder_http_{response.status}")
                 envelope = json.loads(await bounded(response, 500_000))
         result = envelope.get("result") or {}
@@ -465,6 +483,107 @@ class Broker:
         require(envelope.get("id") == 1 and not result.get("isError") and
                 len(content) == 1 and content[0].get("type") == "text", 502, "device_builder_tool_failed")
         return json.loads(content[0]["text"])
+
+    async def builder_ws(self, port, command, arguments, *, sample=False):
+        require(command in {"devices/logs", "firmware/get_jobs", "firmware/get_binaries",
+                            "firmware/download_token", "firmware/upload"}, 404, "unknown_builder_operation")
+        lines = deque(maxlen=50)
+        try:
+            async with asyncio.timeout(12), ClientSession(trust_env=False) as client:
+                async with client.ws_connect(f"ws://127.0.0.1:{port}/ws", max_msg_size=500_000) as socket:
+                    hello = await socket.receive_json()
+                    require(hello.get("ha_addon") is True and hello.get("requires_auth") is False,
+                            502, "builder_ingress_handshake")
+                    await socket.send_json({"command": command, "message_id": "broker", "args": arguments})
+                    while True:
+                        frame = await socket.receive_json()
+                        if frame.get("message_id") != "broker":
+                            continue
+                        require("error_code" not in frame, 502, "builder_command_failed")
+                        if sample and frame.get("event") == "output":
+                            lines.append(self.redacted(str(frame.get("data") or ""))[:480])
+                        elif sample and frame.get("event") == "result":
+                            return {"success": bool((frame.get("data") or {}).get("success")),
+                                    "lines": list(lines)}
+                        elif not sample and "result" in frame:
+                            return frame["result"]
+        except TimeoutError:
+            if sample:
+                return {"success": bool(lines), "sample_timeout": True, "lines": list(lines)}
+            raise Denied(502, "builder_command_timeout") from None
+
+    async def builder_idle(self, port, project, compile_job=None):
+        jobs = await self.builder_ws(port, "firmware/get_jobs", {"configuration": project})
+        require(isinstance(jobs, list), 502, "builder_invalid_jobs")
+        require(not any(row.get("status") in {"queued", "running"} or row.get("queued_update_armed")
+                        or (row.get("is_deferred_install") and row.get("status") == "completed") for row in jobs),
+                409, "builder_project_busy_or_deferred")
+        if compile_job:
+            recent = [row for row in jobs if row.get("job_type") in {"compile", "install", "rename"}]
+            require(recent and max(recent, key=lambda row: row.get("created_at") or "").get("job_id") == compile_job,
+                    409, "builder_compile_changed")
+
+    async def poll_builder(self, port, project, started, action, revision):
+        identifier = started.get("job_id")
+        require(match(SLUG, identifier), 502, "builder_missing_job_id")
+        try:
+            async with asyncio.timeout(900 if action == "compile" else 180):
+                while True:
+                    item = await self.builder_mcp(port, "get_job", {"job_id": identifier, "tail_lines": 40})
+                    require(item.get("configuration") == project, 502, "builder_job_target_mismatch")
+                    status = item.get("status")
+                    if status in {"completed", "failed", "cancelled"}:
+                        return {"success": status == "completed", "revision": revision, "builder_job": identifier,
+                                "status": status, "lines": [self.redacted(str(line))[:480]
+                                                            for line in (item.get("output") or [])[-40:]]}
+                    await asyncio.sleep(2)
+        except TimeoutError:
+            return {"success": False, "status": "unknown", "builder_job": identifier, "revision": revision}
+
+    async def firmware(self, port, project, *, retain=False):
+        rows = await self.builder_ws(port, "firmware/get_binaries", {"configuration": project})
+        eligible = [row["file"] for row in rows if row.get("type") == "ota"]
+        if not eligible:
+            eligible = [row["file"] for row in rows if row.get("type") == "bin"]
+        if len(eligible) != 1:
+            return ""
+        token = await self.builder_ws(port, "firmware/download_token", {
+            "configuration": project, "file": eligible[0],
+        })
+        require(isinstance(token.get("token"), str), 502, "builder_missing_download_token")
+        async with ClientSession(timeout=ClientTimeout(total=30), trust_env=False) as client:
+            async with client.get(f"http://127.0.0.1:{port}/api/firmware/download",
+                                  params={"token": token["token"]}, allow_redirects=False) as response:
+                require(response.status == 200, 502, "builder_download_failed")
+                image = await bounded(response, MAX_FIRMWARE)
+        require(bool(image), 502, "builder_empty_image")
+        digest = hashlib.sha256(image).hexdigest()
+        if retain:
+            self.artifact_store.mkdir(mode=0o700, exist_ok=True)
+            target = self.artifact_store / f"{project}.{digest}.bin"
+            if not target.exists():
+                scratch = target.with_suffix(".tmp")
+                scratch.write_bytes(image)
+                scratch.chmod(0o600)
+                scratch.replace(target)
+                files = sorted(self.artifact_store.glob("*.bin"), key=lambda file: file.stat().st_mtime)
+                for file in files[:-12]:
+                    file.unlink()
+        return digest
+
+    async def retain_if_available(self, port, project):
+        try:
+            return await self.firmware(port, project, retain=True)
+        except (Denied, TimeoutError, OSError):
+            self.audit("artifact", "retention_unavailable")
+            return ""
+
+    async def device_builder_read(self, operation, *, job=None):
+        port = await self.builder_port()
+        if operation == "inventory":
+            return await self.builder_mcp(port, "list_devices", {})
+        require(operation == "job" and match(SLUG, job), 400, "invalid_builder_job")
+        return await self.builder_mcp(port, "get_job", {"job_id": job, "tail_lines": 40})
 
     async def devices(self):
         listing = await self.device_builder_read("inventory")
@@ -482,7 +601,7 @@ class Broker:
 
     async def read(self, action, request):
         if action == "health":
-            return {"version": "0.1.0"}
+            return {"version": "0.2.0"}
         if action == "jobs":
             job = self.jobs.get(request.query.get("id"))
             require(job is not None, 404, "job_not_found")
@@ -521,7 +640,7 @@ class Broker:
         if action == "builder-job":
             return await self.builder_job(request.query.get("id"))
         if action == "artifacts":
-            return await self.upstream("GET", "/artifacts", worker=True)
+            return {"retained_files": sorted(file.name for file in self.artifact_store.glob("*.bin"))}
         if action == "backups":
             data = await self.upstream("GET", "/backups")
             return {"backups": [{k: item.get(k) for k in ("slug", "date", "type", "size")} for item in data["backups"][:100]]}
@@ -622,24 +741,22 @@ class Broker:
             await self.upstream("GET", f"/backups/{slug}/info")
             return self.approval(action, slug)
         if action == "ota":
-            body = await json_body(request, "project", "revision", "artifact")
-            project, revision, artifact = (body[k] for k in ("project", "revision", "artifact"))
+            body = await json_body(request, "project", "revision", "build")
+            project, revision, build = (body[k] for k in ("project", "revision", "build"))
             require(match(PROJECT, project) and project in self.projects and
-                    match(HEX, revision) and match(re.compile(r"[0-9a-f]{64}"), artifact), 400, "invalid_artifact")
-            listing = await self.upstream("GET", "/artifacts", worker=True)
-            require(any(a["project"] == project and a["revision"] == revision and a["artifact"] == artifact
-                        and a["address"] == self.projects[project] for a in listing["artifacts"]), 404, "artifact_not_found")
-            current, _ = await self.revision(clean=True)
-            files = await self.snapshot(project, current)
-            after, _ = await self.revision(clean=True)
-            require(current == after, 409, "revision_changed")
-            return self.approval(action, project, revision, artifact,
-                                 context=(current, self.esp_context(files), self.projects[project]))
+                    match(HEX, revision) and match(SLUG, build), 400, "invalid_ota_request")
+            receipt = self.receipts.get(project)
+            require(receipt is not None and receipt["revision"] == revision and receipt["job"] == build,
+                    409, "broker_compile_required")
+            context = await self.check_esp_context(project, revision, receipt["context"])
+            return self.approval(action, project, revision, build, receipt["artifact"], context=context)
         if action in {"esp-validate", "esp-compile", "esp-logs"}:
-            body = await json_body(request, "project")
-            project = body["project"]
+            keys = ("project", "revision") if action == "esp-compile" else ("project",)
+            body = await json_body(request, *keys)
+            project, revision = body["project"], body.get("revision")
             require(match(PROJECT, project) and project in self.projects, 400, "project_not_allowlisted")
-            return self.job(action, lambda: self.esp(action.removeprefix("esp-"), project))
+            require(action != "esp-compile" or match(HEX, revision), 400, "invalid_revision")
+            return self.job(action, lambda: self.esp(action.removeprefix("esp-"), project, revision))
         raise Denied(404, "unknown_operation")
 
     async def owner_ui(self, request):
@@ -714,20 +831,19 @@ def owner_app(service):
 async def serve():
     options = json.loads(Path("/data/options.json").read_text())
     service = Broker(options, os.environ["SUPERVISOR_TOKEN"])
+    info = await service.upstream("GET", "/addons/self/info")
+    port = info.get("ingress_port")
+    if type(port) is not int or not 1024 <= port <= 65535 or port == BRIDGE_PORT:
+        raise ValueError("Supervisor did not assign a usable ingress port")
     owner = web.AppRunner(owner_app(service), access_log=None)
     await owner.setup()
-    await web.TCPSite(owner, "0.0.0.0", 8099).start()
-    machine = None
-    if options["tls_cert"] or options["tls_key"]:
-        cert, key = (options[name] for name in ("tls_cert", "tls_key"))
-        if any(Path(name).name != name or not name for name in (cert, key)):
-            raise ValueError("TLS files must be filenames in /ssl")
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.minimum_version = ssl.TLSVersion.TLSv1_2
-        tls.load_cert_chain(Path("/ssl") / cert, Path("/ssl") / key)
-        machine = web.AppRunner(machine_app(service), access_log=None)
-        await machine.setup()
-        await web.TCPSite(machine, "0.0.0.0", 8443, ssl_context=tls).start()
+    address = ipaddress.IPv4Address(info["ip_address"])
+    if not address.is_private:
+        raise ValueError("Supervisor ingress address is not private")
+    await web.TCPSite(owner, str(address), port).start()
+    machine = web.AppRunner(machine_app(service), access_log=None)
+    await machine.setup()
+    await web.TCPSite(machine, "127.0.0.1", BRIDGE_PORT).start()
     sync = asyncio.create_task(service.watch_sync())
     service.tasks.add(sync)
     try:
@@ -736,11 +852,11 @@ async def serve():
         for task in list(service.tasks):
             task.cancel()
         await asyncio.gather(*service.tasks, return_exceptions=True)
-        if machine is not None:
-            await machine.cleanup()
+        await machine.cleanup()
         await owner.cleanup()
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     asyncio.run(serve())

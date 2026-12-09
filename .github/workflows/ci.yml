@@ -14,9 +14,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - run: python -m pip install aiohttp==3.14.5 PyYAML==6.0.3
+      - run: python -m pip install homeassistant==2026.11.2 aiohttp==3.14.5
       - run: python -B -m unittest discover -s tests -v
       - run: bash -n tests/container-smoke.sh
       - run: docker build -t ha-maintenance-broker:offline broker
-      - run: docker build -t ha-maintenance-worker:offline worker
       - run: bash tests/container-smoke.sh

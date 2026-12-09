@@ -33,7 +33,10 @@ def arguments():
     traces.add_argument("id")
     traces.add_argument("--run")
     for name in ("esp-validate", "esp-compile", "esp-logs"):
-        commands.add_parser(name).add_argument("project")
+        command = commands.add_parser(name)
+        command.add_argument("project")
+        if name == "esp-compile":
+            command.add_argument("revision")
     reload = commands.add_parser("reload")
     reload.add_argument("revision")
     reload.add_argument("domains", nargs="+")
@@ -42,15 +45,15 @@ def arguments():
     ota = commands.add_parser("ota")
     ota.add_argument("project")
     ota.add_argument("revision")
-    ota.add_argument("artifact")
+    ota.add_argument("build")
     fields = vars(parser.parse_args())
     return fields.pop("action"), {key: value for key, value in fields.items() if value is not None}
 
 
 def main():
     action, fields = arguments()
-    base = os.environ.get("BROKER_URL", "").rstrip("/")
-    token = os.environ.get("BROKER_TOKEN")
+    base = os.environ.get("HA_URL", "").rstrip("/")
+    token = os.environ.get("HA_TOKEN")
     try:
         parts = urllib.parse.urlsplit(base)
         if (parts.scheme != "https" or not parts.hostname or parts.path or parts.username is not None
@@ -59,7 +62,7 @@ def main():
         opener = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
         read = action in {"health", "deployment", "projects", "devices", "artifacts", "backups", "jobs", "approvals",
                           "backup-job", "builder-job", "logs", "registry", "traces"}
-        url = f"{base}/v1/{action}"
+        url = f"{base}/api/maintenance_bridge/v1/{action}"
         if read and fields:
             url += "?" + urllib.parse.urlencode(fields)
         request = urllib.request.Request(url, data=None if read else json.dumps(fields).encode(),
