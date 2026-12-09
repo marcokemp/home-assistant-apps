@@ -1,0 +1,54 @@
+name: Restricted HA Maintenance Broker
+slug: ha_maintenance_broker
+version: "0.1.0"
+description: Allowlisted diagnostics and owner-approved maintenance
+arch: [amd64, aarch64]
+startup: application
+boot: auto
+init: false
+homeassistant_api: true
+hassio_api: true
+hassio_role: admin
+ingress: true
+ingress_port: 8099
+panel_admin: true
+ports:
+  8443/tcp: null
+ports_description:
+  8443/tcp: Dedicated private HTTPS API (disabled until TLS is configured)
+map:
+  - type: homeassistant_config
+    read_only: true
+    path: /homeassistant
+  - type: ssl
+    read_only: true
+options:
+  machine_token: ""
+  operator_code: ""
+  worker_token: ""
+  worker_host: local-ha-maintenance-worker
+  tls_cert: ""
+  tls_key: ""
+  device_builder_host: ""
+  device_builder_token: ""
+  backup_password: ""
+  auto_reload_validated: false
+  app_logs: []
+  reload_domains: [automation, script, scene, template]
+  projects: []
+schema:
+  machine_token: password
+  operator_code: password
+  worker_token: password
+  worker_host: str
+  tls_cert: str
+  tls_key: str
+  device_builder_host: str
+  device_builder_token: password
+  backup_password: password
+  auto_reload_validated: bool
+  app_logs: [str]
+  reload_domains: [str]
+  projects:
+    - file: str
+      address: str
